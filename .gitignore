@@ -1,0 +1,6 @@
+# токен і особисті дані користувачів
+bot_state.json*
+*token*
+*.env
+__pycache__/
+.venv/

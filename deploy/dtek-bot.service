@@ -1,0 +1,20 @@
+[Unit]
+Description=DTEK schedule Telegram bot
+After=network-online.target dtek.service
+Wants=network-online.target
+
+[Service]
+User=dtek-bot
+WorkingDirectory=/opt/dtek-bot
+StateDirectory=dtek-bot
+Environment=DTEK_API=http://127.0.0.1:8080
+Environment=DTEK_BOT_TOKEN_FILE=/path/to/bot-token
+Environment=DTEK_BOT_STATE=/var/lib/dtek-bot/bot_state.json
+Environment=DTEK_BOT_HOOK=127.0.0.1:8081
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/dtek-bot/bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
