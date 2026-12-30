@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -62,11 +63,18 @@ SYNC_PAUSE = 5  # с між повторними підписками: серв�
 # наступна спроба за 30 с візьме готове. Запити користувача чекають як раніше.
 BG_TIMEOUT = 20
 STATUS_TIMEOUT = 60  # автооновлення статусу — свій потік, нікого не затримує: повільний сайт (24 с) встигає
+SLOW_AFTER = 8  # с: плашку на кнопку Telegram приймає лише перші секунди — сайт мовчить довше, кажемо про це одразу
+SLOW = ("⏳ Сайт не відповідає або відповідає повільно. Якщо відповість за кілька хвилин, зроблю все сам. "
+        "Інакше спробуйте пізніше.")
+NOTICE_FOR = 30  # с: на текст Telegram плашку не показує — коротке повідомлення без звуку, яке саме зникає
 STATUS_RETRY = timedelta(minutes=2)  # статус не оновився (сайт, Telegram) — наступна спроба
 SWEEP_RETRY = timedelta(minutes=10)  # нічна очистка вдалася не в усіх чатах — ще раз, поки повідомлення молодші 48 год
 REFRESH_COOLDOWN = 30  # с між натисканнями «🔄 Оновити» в одному чаті
 REMIND_WINDOW = timedelta(minutes=5)  # бот був вимкнений довше — старе нагадування вже не надсилаємо
 SWEEP_HOUR, SWEEP_AGE = 4, 24 * 3600  # щодня о 04:00 (Київ) видаляти повідомлення, старші за 24 год
+DELETE_LIMIT = 48 * 3600  # старіше Telegram видалити не дає
+OLD_STATUS = "🗂 Старий графік, більше не оновлюється. Актуальний — у закріпленому повідомленні."
+NOT_FOUND = "message to delete not found"  # відмова deleteMessage: повідомлення вже немає
 CLEAR_DEPTH = 1000  # скільки останніх повідомлень чату /clear пробує видалити (Telegram дає видаляти лише за 48 год)
 PLAN_TTL = timedelta(minutes=30)  # як часто бот бере графік активної адреси для нагадувань
 SEND_TTL = timedelta(minutes=2)  # перед самим нагадуванням — свіжий графік
@@ -356,7 +364,8 @@ class Bot:
             return result
         self.tg = tracked
         self.sweep_after = datetime.min  # не раніше — після невдалої очистки
-        self.swept_day = None  # дата останньої нічної очистки (у пам'яті: після перезапуску — ще раз, не страшно)
+        self.swept_pass = None  # останній завершений прохід нічної очистки (у пам'яті: після перезапуску — ще раз, не страшно)
+        self.sweeping = (None, set())  # поточний прохід і вже очищені в ньому чати
         self.refreshed = {}  # chat_id → time.monotonic() останнього «🔄»; лише в пам'яті
         self.searches = {}  # chat_id → введення адреси (списки awaiting), для яких зараз іде пошук на сайті
         self.rendered = {}  # (chat_id, message_id) → хеш показаного статусу: «Без змін» без зайвого завантаження
@@ -433,6 +442,8 @@ class Bot:
 
     @staticmethod
     def refresh_button(place):
+        if place is None:
+            return {"inline_keyboard": []}
         return {"inline_keyboard": [[{"text": "🔄 Оновити",
                                       "callback_data": f"r:{place_id(place['address'], place['provider'])}"}]]}
 
@@ -477,16 +488,24 @@ class Bot:
                 self.forget(member["chat"]["id"])
             return
         if "callback_query" in update:
-            q, toast = update["callback_query"], None
+            q, toast, answered = update["callback_query"], None, []
+
+            def answer(text):
+                with self.lock:
+                    if answered:
+                        return
+                    answered.append(True)
+                self.tg("answerCallbackQuery", callback_query_id=q["id"], **({"text": text[:200]} if text else {}))
             try:
                 if q.get("message"):
                     m = q["message"]
                     buttons = [b.get("callback_data") or "" for row in (m.get("reply_markup") or {}).get("inline_keyboard") or []
                                for b in row]
-                    toast = self.on_button(m["chat"]["id"], m["message_id"], q.get("data") or "",
-                                           next(filter(None, map(opener_of, buttons)), None))
+                    with self.if_slow(answer):
+                        toast = self.on_button(m["chat"]["id"], m["message_id"], q.get("data") or "",
+                                               next(filter(None, map(opener_of, buttons)), None))
             finally:  # інакше в Telegram крутиться годинник на кнопці
-                self.tg("answerCallbackQuery", callback_query_id=q["id"], **({"text": toast[:200]} if toast else {}))
+                answer(toast)
             return
         msg = update.get("message") or {}
         text, chat_id = (msg.get("text") or "").strip(), (msg.get("chat") or {}).get("id")
@@ -550,6 +569,38 @@ class Bot:
                 self.note_input(session, self.send(chat_id, f"Адреса задовга (до {MAX_ADDRESS_LEN} символів)"))
             else:
                 self.send(chat_id, f"Щоб додати адресу, натисніть «{ADD_ADDRESS}».")
+
+    @staticmethod
+    def later(seconds, target, *args):
+        """Виконати target у фоні через seconds → Timer (можна cancel())."""
+        def run():
+            try:
+                target(*args)
+            except TRANSIENT:  # підказка чи прибирання — не вдалося, то й не вдалося
+                pass
+        timer = threading.Timer(seconds, run)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    @contextmanager
+    def if_slow(self, show):
+        """Дія триває довше SLOW_AFTER — show(SLOW), а сама дія йде далі."""
+        timer = self.later(SLOW_AFTER, show, SLOW)
+        try:
+            yield
+        finally:
+            timer.cancel()
+
+    def notice(self, chat_id, text, markup=None):
+        """Замість плашки там, де кнопки немає: без звуку і зникає через NOTICE_FOR."""
+        if self.is_stopped(chat_id):
+            return None
+        sent = self.tg("sendMessage", chat_id=chat_id, text=text, disable_notification=True,
+                       **({"reply_markup": markup} if markup else {})) or {}
+        if sent.get("message_id"):
+            self.later(NOTICE_FOR, self.delete_one, chat_id, sent["message_id"])
+        return sent
 
     def note_input(self, session, msg):
         """Повідомлення (користувача чи бота) належить до цього введення адреси: «❌» видалить і його."""
@@ -623,7 +674,7 @@ class Bot:
         if not place:
             return "Цієї адреси вже немає в збережених"
         if kind == "s":
-            return self.select(chat_id, place)
+            return self.select(chat_id, place, message_id, opener)
         if kind == "r":
             with self.lock:
                 left = self.refreshed.get(chat_id, -REFRESH_COOLDOWN) + REFRESH_COOLDOWN - time.monotonic()
@@ -655,7 +706,8 @@ class Bot:
             with self.lock:
                 provider = self.chat(chat_id)["provider"]
             self.tg("sendChatAction", chat_id=chat_id, action="typing")
-            r = self.lookup(address, provider, f"tg-{chat_id}")
+            with self.if_slow(lambda text: session and self.notice(chat_id, text)):  # порожній — скасовано
+                r = self.lookup(address, provider, f"tg-{chat_id}")
         except Exception as e:
             with self.writing(chat_id):
                 with self.lock:
@@ -663,15 +715,19 @@ class Bot:
                 if not isinstance(e, ApiError):
                     raise
                 if active:  # awaiting лишається — можна одразу надіслати виправлену адресу
-                    hint = "\n\nПеревірте адресу: місто, вулиця, будинок." if e.kind == "address" else ""
-                    self.note_input(session, self.send_late(chat_id, f"⚠️ {html.escape(str(e))}{hint}",
-                                                            {"inline_keyboard": [cancel_row("", message_id)]}))
+                    markup = {"inline_keyboard": [cancel_row("", message_id)]}
+                    if site_down(e):
+                        sent = self.notice(chat_id, f"⚠️ {e}", markup)
+                    else:
+                        hint = "\n\nПеревірте адресу: місто, вулиця, будинок." if e.kind == "address" else ""
+                        sent = self.send_late(chat_id, f"⚠️ {html.escape(str(e))}{hint}", markup)
+                    self.note_input(session, sent)
             return
         # зберігаємо в написанні сайту — так той самий будинок не задвоїться
         place = {"address": r.get("address") or address, "provider": r.get("provider") or provider}
         note = self.activate(chat_id, place, r, session)
         if note is not None:
-            self.new_status(chat_id, r, place, note)
+            self.replace_status(chat_id, r, place, note)
 
     def activate(self, chat_id, place, r, session=None):
         """Адреса стає першою в збережених і активною (підписка — на неї); перша адреса вмикає сповіщення.
@@ -706,17 +762,31 @@ class Bot:
             return f"\n\n🔔 Сповіщення увімкнено. Налаштувати — «{SETTINGS}»."
         return "\n\n🔔 Тепер це активна адреса для сповіщень." if changed else ""
 
-    def select(self, chat_id, place):
-        """Адреса зі списку «Мої адреси»: графік новим повідомленням, і вона стає активною."""
+    def select(self, chat_id, place, list_id, opener=None):
+        """Адреса зі списку «Мої адреси» (повідомлення list_id): стає активною, графік — у статусі. Обрали вже
+        активну — графіка, мабуть, не видно (видалили з телефона): тоді завжди новий. → підказка для кнопки."""
+        again = self.is_current(chat_id, place)
         self.tg("sendChatAction", chat_id=chat_id, action="typing")
         try:
             r = self.lookup(place["address"], place["provider"], f"tg-{chat_id}")
         except ApiError as e:
-            return self.send_late(chat_id, f"⚠️ {html.escape(str(e))}")
-        self.new_status(chat_id, r, place, self.activate(chat_id, place, r))
+            return f"⚠️ {e}"
+        note = self.activate(chat_id, place, r)
+        with self.writing(chat_id):  # меню і правка разом: інакше паралельний вибір перемалює список застарілим
+            with self.lock:
+                menu = self.addresses_menu(chat_id, opener)
+            if not self.is_stopped(chat_id):  # /stop, поки чекали графік
+                try:
+                    self.try_edit(chat_id, list_id, *menu)  # активна — перша і з 🔔
+                except TG_NETWORK:  # графік важливіший за список
+                    pass
+        if self.replace_status(chat_id, r, place, note, again):
+            return "Графік — у закріпленому повідомленні. Не бачите його? Оберіть цю адресу ще раз."
 
     def show(self, chat_id, place, message_id):
         """«🔄 Оновити»: графік у тому самому повідомленні (не вдалося — новим). → підказка для кнопки."""
+        with self.lock:
+            was_status = message_id == self.chat(chat_id).get("status_msg")
         try:
             r = self.lookup_place(chat_id, place)
         except ApiError as e:
@@ -726,7 +796,7 @@ class Bot:
                 c = self.chat(chat_id)
                 if c.get("stopped"):
                     return STOPPED
-                if place not in c["saved"] or (message_id == c.get("status_msg") and place != c["notify"]):
+                if place not in c["saved"] or (was_status and (message_id != c.get("status_msg") or place != c["notify"])):
                     return "Адресу вже змінено"
             try:
                 return "Оновлено" if self.edit_status(chat_id, message_id, r, place) else "Без змін"
@@ -792,14 +862,18 @@ class Bot:
                 error = error or e
         raise error
 
+    def addresses_menu(self, chat_id, opener=None):
+        notify = self.chat(chat_id)["notify"]
+        rows = self.place_rows(chat_id, "s", lambda p: "🔔 " if p == notify else "")
+        if not rows:
+            return f"Збережених адрес немає. «{ADD_ADDRESS}» — додати.", None
+        return ("Ваші адреси (🔔 — активна, на неї приходять сповіщення). Оберіть адресу — вона стане активною:",
+                {"inline_keyboard": rows + [cancel_row("close", opener)]})
+
     def list_addresses(self, chat_id, opener=None):
         with self.lock:
-            notify = self.chat(chat_id)["notify"]
-            rows = self.place_rows(chat_id, "s", lambda p: "🔔 " if p == notify else "")
-        if not rows:
-            return self.send(chat_id, f"Збережених адрес немає. «{ADD_ADDRESS}» — додати.")
-        self.send(chat_id, "Ваші адреси (🔔 — активна, на неї приходять сповіщення). Оберіть адресу — вона стане активною:",
-                  {"inline_keyboard": rows + [cancel_row("close", opener)]})
+            menu = self.addresses_menu(chat_id, opener)
+        self.send(chat_id, *menu)
 
     def delete(self, chat_id, place):
         """Видалити адресу; активна переходить на наступну. Підписка на неї і статус — у фоні: обидва чекають сайт.
@@ -883,18 +957,21 @@ class Bot:
             return "Збережено"
         if not push and not place:
             return f"Спершу додайте адресу: «{ADD_ADDRESS}»"
+        toast = "Збережено"
         try:
             if push:
                 if place:
                     self.unsubscribe(chat_id)
             else:
-                self.subscribe(chat_id, place["address"], place["provider"])
+                self.try_subscribe(chat_id, place)
         except ApiError as e:
-            return f"⚠️ {e}"
+            if push or not site_down(e):
+                return f"⚠️ {e}"
+            toast = "Збережено. Сайт зараз не відповідає — сповіщення про зміни підключаться протягом години після відновлення"
         with self.lock:
             c["push"] = not push
             self.save()
-        return "Збережено"
+        return toast
 
     # --- закріплені: «Меню» (несе клавіатуру; Telegram прибирає її разом із повідомленням) і останній статус
     def pin(self, chat_id, key, message_id):
@@ -950,8 +1027,8 @@ class Bot:
         користувачу: refresh_due спробує ще раз через STATUS_RETRY. → True, якщо не відповів сайт."""
         with self.lock:
             c = self.chat(chat_id) if str(chat_id) in self.state else {}
-            place, message_id = c.get("notify"), c.get("status_msg")
-        if not place or not message_id:
+            place = c.get("notify")
+        if not place or c.get("stopped"):
             return
         try:
             r = self.lookup_place(chat_id, place, STATUS_TIMEOUT)
@@ -966,7 +1043,7 @@ class Bot:
             with self.lock:  # поки чекали графік, могли зупинити бота, змінити чи видалити адресу
                 c = self.state.get(str(chat_id)) or {}
                 message_id = c.get("status_msg")
-                if c.get("stopped") or not c.get("notify") or not message_id:
+                if c.get("stopped") or not c.get("notify"):
                     return
                 if c["notify"] != place:
                     return self.retry_status(chat_id, timedelta(0))  # наступне коло покаже нову адресу
@@ -974,9 +1051,10 @@ class Bot:
             try:
                 self.ensure_menu(chat_id)  # «Меню» видалили — повернути разом з автооновленням
                 try:
-                    self.edit_status(chat_id, message_id, r, place)
-                    if self.status_pinned(chat_id, message_id) or self.pin(chat_id, "status", message_id):
-                        return
+                    if message_id:  # немає — сайт не відповів на /start чи першу адресу
+                        self.edit_status(chat_id, message_id, r, place)
+                        if self.status_pinned(chat_id, message_id) or self.pin(chat_id, "status", message_id):
+                            return
                 except TgError as e:  # видалено — нове нижче; заблоковано — забути
                     if is_gone(e):
                         raise
@@ -1000,7 +1078,7 @@ class Bot:
         """Оновити закріплені статуси, у яких за графіком змінився рядок «Зараз» (світло вимкнули/увімкнули)."""
         with self.lock:
             chats = {int(cid): c["notify"]["provider"] for cid, c in self.state.items()
-                     if c.get("notify") and c.get("status_msg")}
+                     if c.get("notify") and not c.get("stopped")}
             due = []
             for chat_id in chats:
                 if chat_id not in self.status_due:  # після запуску — до найближчої межі півгодини
@@ -1019,11 +1097,11 @@ class Bot:
         chat = self.tg("getChat", chat_id=chat_id) or {}
         return (chat.get("pinned_message") or {}).get("message_id") == message_id
 
-    def new_status(self, chat_id, r, place, note="", silent=False, repin=False, force_new=False):
+    def new_status(self, chat_id, r, place, note="", silent=False, replace=False, again=False):
         """Графік активної адреси — у закріплений статус. Наявний правиться на місці й закріплюється ще раз
         (новим не замінюємо: старше 48 год Telegram видалити не дасть — і воно висіло б назавжди). Нове
-        повідомлення — лише якщо статус видалено (або force_new). Поки чекали графік, бота зупинили чи змінили
-        адресу — нічого не робить."""
+        повідомлення — якщо статус видалено; replace — якщо Telegram дає видалити старий (до 48 год); again — завжди.
+        Поки чекали графік, бота зупинили чи змінили адресу — нічого не робить. → True, якщо виправлено наявний."""
         with self.writing(chat_id):
             if not self.is_current(chat_id, place):
                 return
@@ -1031,25 +1109,44 @@ class Bot:
             self.ensure_menu(chat_id)
             with self.lock:
                 old = self.chat(chat_id).get("status_msg")
-            if old and not force_new:
+            if old and replace:
+                refusal = self.delete_one(chat_id, old)
+                if refusal is None or NOT_FOUND in refusal:
+                    old = None
+            if old and not again:
                 try:
                     self.edit_status(chat_id, old, r, place, note)
-                    if (not repin and self.status_pinned(chat_id, old)) or self.pin(chat_id, "status", old):
-                        return
+                    if (not replace and self.status_pinned(chat_id, old)) or self.pin(chat_id, "status", old):
+                        return True
                 except TgError:  # видалено
                     pass
             sent = self.post_status(chat_id, r, place, note, silent)
             if sent.get("message_id"):
-                self.pin(chat_id, "status", sent["message_id"])
-                if old:
-                    try:
-                        self.tg("deleteMessage", chat_id=chat_id, message_id=old)
-                    except TgError:  # уже видалено або старше 48 год
-                        pass
+                try:
+                    self.pin(chat_id, "status", sent["message_id"])
+                finally:  # і коли закріпити не дала мережа: status_msg уже новий, до старого ніхто не повернеться
+                    if old:
+                        try:
+                            self.tg("deleteMessage", chat_id=chat_id, message_id=old)
+                        except TRANSIENT:  # старше 48 год — застарілий графік не лишаємо; уже видалено — теж не вийде
+                            try:
+                                self.edit_content(chat_id, old, OLD_STATUS, render_blank(), None)
+                            except TRANSIENT:
+                                pass
+
+    def replace_status(self, chat_id, r, place, note="", again=False):
+        """Статус після дії користувача (обрав чи додав адресу, «🧹»): новий замість наявного, бо видалене з телефона
+        зникає лише в користувача, а боту Telegram каже, що повідомлення на місці. Старший за 48 год не видалити —
+        правимо на місці, щоб не лишати в чаті зайвого. → True, якщо виправлено на місці."""
+        try:
+            return self.new_status(chat_id, r, place, note, replace=True, again=again)
+        except TRANSIENT:  # закріплений статус може бути ще про стару адресу — виправить найближче оновлення
+            self.retry_status(chat_id, timedelta(0))
+            raise
 
     def clear(self, chat_id, last_id):
-        """Лишити в чаті тільки два закріплені: «Меню» і свіжий статус активної адреси. Обидва не пересоздаються:
-        закріплюються ще раз (користувач міг відкріпити), статус правиться на місці; нові — лише замість видалених.
+        """Лишити в чаті тільки «Меню» і свіжий закріплений статус активної адреси.
+        Сайт не відповів за SLOW_AFTER — статус лишається, який був (оновиться сам), а чат очищується однаково.
         Потім видаляється решта: свої, користувача, push сервера, службові «закріплено». Номери повідомлень у приватному чаті йдуть
         підряд, тож видаляємо діапазон."""
         with self.lock:
@@ -1057,24 +1154,35 @@ class Bot:
         r = None
         if place:
             try:
-                r = self.lookup_place(chat_id, place)
-            except ApiError as e:  # без свіжого графіка нічого не чіпаємо
-                return self.send_late(chat_id, f"⚠️ {html.escape(str(e))}\nЧат не очищено — спробуйте ще раз.")
-        if r is not None:
-            self.new_status(chat_id, r, place, repin=True)
+                r = self.lookup_place(chat_id, place, SLOW_AFTER)
+            except ApiError:
+                self.retry_status(chat_id, timedelta(0))
+        with self.writing(chat_id):  # до кінця видалення: інакше новий статус паралельної дії потрапить у діапазон
+            if r is not None:
+                self.replace_status(chat_id, r, place)
+            else:
+                self.ensure_menu(chat_id)
             if self.is_stopped(chat_id):  # /stop, поки чекали графік
                 return
-        else:
-            self.ensure_menu(chat_id)
-            hint = self.send(chat_id, f"Адрес немає. «{ADD_ADDRESS}» — додати адресу.") or {}
-        with self.lock:
-            c = self.chat(chat_id)
-            if r is None:
-                c["status_msg"] = hint.get("message_id")
-            keep = {c.get("menu_msg"), c.get("status_msg")} - {None}
-            self.save()
-        top = max([last_id, *keep]) + 3  # +службові «закріплено» після нових
-        self.delete_ids(chat_id, [i for i in range(top, max(top - CLEAR_DEPTH, 0), -1) if i not in keep])
+            if not place:
+                hint = self.send(chat_id, f"Адрес немає. «{ADD_ADDRESS}» — додати адресу.") or {}
+            with self.lock:
+                c = self.chat(chat_id)
+                if not place:
+                    c["status_msg"] = hint.get("message_id")
+                keep = {c.get("menu_msg"), c.get("status_msg")} - {None}
+                self.save()
+            top = max([last_id, *keep]) + 3  # +службові «закріплено» після нових
+            self.delete_ids(chat_id, [i for i in range(top, max(top - CLEAR_DEPTH, 0), -1) if i not in keep])
+
+    def delete_one(self, chat_id, message_id):
+        """→ None — видалено, інакше текст відмови. 429 і 5xx — виняток."""
+        try:
+            self.tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+        except TgError as e:
+            if e.code == 429 or e.code >= 500:
+                raise
+            return str(e)
 
     def delete_ids(self, chat_id, ids):
         """Видалити повідомлення; ids — від новіших до старіших. 429 і 5xx — виняток: видалено не все."""
@@ -1082,16 +1190,12 @@ class Bot:
             batch = ids[i:i + 100]
             try:
                 self.tg("deleteMessages", chat_id=chat_id, message_ids=batch)
-            except TgError as e:  # у пачці є старші за 48 год — поштучно, далі ще старші, тож зупиняємось
+            except TgError as e:  # одне невидаленне повідомлення зриває всю пачку — тоді поштучно
                 if e.code == 429 or e.code >= 500:
                     raise
-                for message_id in batch:
-                    try:
-                        self.tg("deleteMessage", chat_id=chat_id, message_id=message_id)
-                    except TgError as e:
-                        if e.code == 429 or e.code >= 500:
-                            raise
-                break
+                refusals = [self.delete_one(chat_id, message_id) for message_id in batch]
+                if None not in refusals and any(NOT_FOUND not in x for x in refusals):
+                    break  # уся пачка старша за 48 год (далі ще старші) або чат недоступний
 
     # --- нічна очистка: Bot API не дає читати історію, тож бот сам веде хронологію (номер, час) повідомлень чату.
     # Номери в приватному чаті ростуть з часом: якщо повідомлення N старше 24 год — старші й усі до нього.
@@ -1105,40 +1209,62 @@ class Bot:
                 seen.append([message_id, int(date or time.time())])
                 del seen[:-500]
 
-    def sweep(self, now_ts):
+    def sweep(self, now_ts, finished=None):
         """Видалити в усіх чатах повідомлення, старші за SWEEP_AGE, крім закріплених «Меню» і статусу.
-        → False, якщо десь не вдалося: там swept/seen не змінені, наступний виклик видалить пропущене."""
-        done = True
+        finished — чати, вже очищені в цьому проході (доповнюється). → False, якщо десь не вдалося.
+        swept — номер, до якого все вже старше 48 год: молодші лишаються в seen, тож наступний прохід перевірить їх ще раз."""
+        finished = set() if finished is None else finished
+        done, cleaned, known_total, deleted, refused = True, 0, 0, 0, []
         with self.lock:
-            chats = list(self.state)
+            chats = [cid for cid in self.state if cid not in finished]
         for cid in chats:
             with self.lock:
                 c = self.state.get(cid)
                 if c is None or c.get("stopped"):  # зупинений чат не чіпаємо
                     continue
+                expired = [i for i, t in c.get("seen") or [] if t <= now_ts - DELETE_LIMIT]
+                if expired:
+                    c["swept"], c["seen"] = max(expired), [x for x in c["seen"] if x[0] > max(expired)]
+                    self.save()
                 swept = c.get("swept", 0)
-                top = max((i for i, t in c.get("seen") or [] if t <= now_ts - SWEEP_AGE), default=0)
-                if top <= swept:
-                    continue
                 keep = {c.get("menu_msg"), c.get("status_msg")}
+                old = [i for i, t in c.get("seen") or [] if t <= now_ts - SWEEP_AGE and i > swept]
+            if not old:
+                continue
+            top = max(old)
+            known = [i for i in reversed(old) if i not in keep]
             try:
-                self.delete_ids(int(cid), [i for i in range(top, max(swept, top - CLEAR_DEPTH), -1) if i not in keep])
+                # відомі — поштучно: видно відмову, і одне невидаленне не зриває пачку; решта (службові тощо) — пачками
+                results = [self.delete_one(int(cid), i) for i in known]
+                skip = keep.union(known)
+                self.delete_ids(int(cid), [i for i in range(top, max(swept, top - CLEAR_DEPTH), -1) if i not in skip])
             except TRANSIENT as e:
                 print(f"dtek-bot: нічна очистка: {type(e).__name__}: {e}", flush=True)
                 done = False
                 continue
-            with self.lock:
-                c["swept"], c["seen"] = top, [x for x in c["seen"] if x[0] > top]
-                self.save()
+            finished.add(cid)
+            cleaned += 1
+            known_total += len(known)
+            deleted += results.count(None)
+            refused += [x for x in results if x and NOT_FOUND not in x]
+        print(f"dtek-bot: нічна очистка: чатів {cleaned}, перевірено повідомлень {known_total}, "
+              f"видалено {deleted}, не видалено {len(refused)}"
+              + (f" ({'; '.join(sorted(set(refused)))})" if refused else ""), flush=True)
         return done
 
     def sweep_due(self, now):
-        """Щодня після SWEEP_HOUR; вдалося не в усіх чатах — ще раз через SWEEP_RETRY."""
-        if now.hour < SWEEP_HOUR or self.swept_day == now.date() or now < self.sweep_after:
+        """Щодня два проходи: о SWEEP_HOUR і через годину (наступної ночі повідомленню вже понад 48 год, тож
+        одна спроба могла б його пропустити назавжди). Вдалося не в усіх чатах — ще раз через SWEEP_RETRY."""
+        this_pass = (now.date(), min(now.hour, SWEEP_HOUR + 1))
+        if now.hour < SWEEP_HOUR or self.swept_pass == this_pass:
+            return
+        if self.sweeping[0] != this_pass:
+            self.sweeping = (this_pass, set())
+        elif now < self.sweep_after:
             return
         self.sweep_after = now + SWEEP_RETRY
-        if self.sweep(time.time()):  # не now.timestamp(): now — київський час без поясу, на сервері дав би UTC+2
-            self.swept_day = now.date()
+        if self.sweep(time.time(), self.sweeping[1]):  # не now.timestamp(): now — київський час без поясу, на сервері дав би UTC+2
+            self.swept_pass = this_pass
 
     def try_subscribe(self, chat_id, place):
         """subscribe(); не вдалося — позначити чат: sync_subscriptions повторить."""
@@ -1263,7 +1389,8 @@ class Bot:
             try:
                 self.new_status(chat_id, self.lookup_place(chat_id, place), place, note)
             except ApiError as e:
-                self.send_late(chat_id, f"⚠️ {html.escape(str(e))}{note}")
+                self.notice(chat_id, f"⚠️ {e}")
+                self.retry_status(chat_id, timedelta(0))  # статус надішле найближче оновлення
 
     # --- нагадування за графіком (окремий потік, раз на 30 с)
     def tick(self, now):
@@ -1274,10 +1401,11 @@ class Bot:
         down = set()  # постачальники, що в цьому проході не відповіли: решта їхніх чатів — без запиту
         for chat_id, place, remind, fired in chats:
             not_before, step = self.retry.get(chat_id, (None, -1))
-            if not_before and now < not_before:
-                continue
+            paused = bool(not_before and now < not_before)  # сервер не питаємо, але відоме нагадування — вчасно
             try:
-                self.remind(chat_id, place, remind, fired, now, down)
+                self.remind(chat_id, place, remind, fired, now, down | {place["provider"]} if paused else down)
+                if paused:
+                    continue
                 self.retry.pop(chat_id, None)
                 if self.error_logged and not self.retry:
                     print(f"dtek-bot: нагадування: сервер знову відповідає (помилок після останнього запису: "
@@ -1289,6 +1417,8 @@ class Bot:
                 else:
                     print(f"dtek-bot: нагадування: TgError: {e}", flush=True)
             except (ApiError, OSError) as e:  # пауза за цією адресою; адреси в журнал не пишемо
+                if paused:  # графіка ще не було жодного разу
+                    continue
                 step = min(step + 1, len(RETRY_STEPS) - 1)
                 self.retry[chat_id] = (now + RETRY_STEPS[step], step)
                 self.errors += 1
@@ -1431,8 +1561,14 @@ def status_forever(bot):
             bot.refresh_due(now)
         except Exception as e:
             print(f"dtek-bot: оновлення статусу: {type(e).__name__}: {e}", flush=True)
+        time.sleep(30)
+
+
+def sweep_forever(bot):
+    """Окремо від статусів: ті можуть довго чекати сайт, а очистці він не потрібен."""
+    while True:
         try:
-            bot.sweep_due(now)
+            bot.sweep_due(now_kyiv())
         except Exception as e:
             print(f"dtek-bot: нічна очистка: {type(e).__name__}: {e}", flush=True)
         time.sleep(30)
@@ -1504,6 +1640,7 @@ def main():
     bot = Bot(tg)
     threading.Thread(target=remind_forever, args=(bot,), daemon=True).start()
     threading.Thread(target=status_forever, args=(bot,), daemon=True).start()
+    threading.Thread(target=sweep_forever, args=(bot,), daemon=True).start()
     threading.Thread(target=sync_forever, args=(bot,), daemon=True).start()
     host, _, port = HOOK.rpartition(":")
     hook = ThreadingHTTPServer((host or "127.0.0.1", int(port)), make_hook(bot))

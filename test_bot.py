@@ -457,15 +457,16 @@ class BotTest(unittest.TestCase):
         n = len(self.calls)
         self.bot.sweep(now)
         deleted = [i for m, p in self.calls[n:] if m == "deleteMessages" for i in p["message_ids"]]
-        # перший раз — усе до 110 (й давніші за хронологію), крім закріплених 101 і 103
-        self.assertEqual(deleted, [110, 109, 108, 107, 106, 105, 104, 102, *range(100, 0, -1)])
+        # 103 і давніші — понад 48 год, Telegram їх не видалить
+        self.assertEqual(deleted, list(range(109, 103, -1)))
+        self.assertIn(("deleteMessage", {"chat_id": 1, "message_id": 110}), self.calls[n:])  # відоме — поштучно
+        self.assertEqual((c["swept"], [x[0] for x in c["seen"]]), (103, [110, 120]))
+        self.bot.sweep(now + day)  # наступної ночі — від 111 до 120
         self.assertEqual((c["swept"], [x[0] for x in c["seen"]]), (110, [120]))
         n = len(self.calls)
-        self.bot.sweep(now + 3600)  # нічого нового, старшого за добу
-        self.assertFalse([m for m, _ in self.calls[n:] if m.startswith("delete")])
-        self.bot.sweep(now + day)  # наступної ночі — від 111 до 120
+        self.bot.sweep(now + day)
         deleted = [i for m, p in self.calls[n:] if m == "deleteMessages" for i in p["message_ids"]]
-        self.assertEqual(deleted, list(range(120, 110, -1)))
+        self.assertEqual(deleted, list(range(119, 110, -1)))
 
     def test_hook_tracks_push_message_id(self):
         self.add(1, "Дніпро, Калинова, 116")
@@ -804,7 +805,7 @@ class BotTest(unittest.TestCase):
         self.assertFalse(c.get("status_msg") or c.get("menu_msg"))
 
     def test_address_changed_during_refresh(self):
-        status = self.two_addresses()
+        self.two_addresses()
         real = self.bot.lookup
         for reply in (SAMPLE, bot.ApiError("немає вулиці", "address")):
             with self.subTest(ok=reply is SAMPLE):
@@ -820,7 +821,7 @@ class BotTest(unittest.TestCase):
                 self.bot.refresh_status(1)
                 self.lookup_reply = SAMPLE
                 self.assertEqual(self.calls[self.seen:], [])
-                self.assertIn(first, self.captions(status)[-1])
+                self.assertIn(first, self.sent()[-1]["text"])
                 self.assertLessEqual(self.bot.status_due[1], self.due)  # оновлення нової адреси не відкладено
 
     def test_address_changed_during_refresh_is_shown_next_pass(self):
@@ -1115,13 +1116,70 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.bot.status_due[1], now + timedelta(minutes=2))
         self.assertNotIn("sendPhoto", [m for m, _ in self.calls[n:]])  # тайм-аут — не «видалено»: другого статусу немає
 
+    def sweep_against(self, sent, now, fail_batch=None, stuck=()):
+        """Очистка чату 1 проти Telegram з правилами його сервера: пачка — все або нічого, відсутні пропускає,
+        старше 48 год не видаляється. sent: {номер: час}. → (що лишилось у чаті, журнал)"""
+        self.bot.state.clear()
+        self.bot.chat(1)["seen"] = [[i, t] for i, t in sorted(sent.items())]
+        left, batches = dict(sent), []
+        blocked = lambda i: i in left and (i in stuck or left[i] <= now - 48 * 3600)
+
+        def tg(method, chat_id, message_ids=None, message_id=None):
+            if method == "deleteMessages":
+                batches.append(message_ids)
+                if len(batches) == 1 and fail_batch == "silent":  # не зміг прочитати повідомлення — «успіх» без видалення
+                    return True
+                if any(map(blocked, message_ids)):
+                    raise bot.TgError("Bad Request: message can't be deleted for everyone", 400)
+                for i in message_ids:
+                    left.pop(i, None)
+                return True
+            if message_id not in left:
+                raise bot.TgError("Bad Request: message to delete not found", 400)
+            if blocked(message_id):
+                raise bot.TgError("Bad Request: message can't be deleted for everyone", 400)
+            del left[message_id]
+        log = io.StringIO()
+        with mock.patch.object(self.bot, "tg", tg), contextlib.redirect_stdout(log):
+            self.bot.sweep(now)
+        return sorted(left), log.getvalue()
+
+    def test_sweep_goes_on_past_undeletable_message(self):
+        now = 2_000_000_000
+        sent = {i: now - 45 * 3600 + i for i in (1000, 1001, 1100, 1190, 1200)}  # діапазон понад 100 номерів
+        left, log = self.sweep_against(sent, now, stuck={1190})  # невидаленне — в першій пачці
+        self.assertEqual(left, [1190])
+        self.assertIn("чатів 1, перевірено повідомлень 5, видалено 4, не видалено 1 (", log)
+        self.assertEqual(len(log.splitlines()), 1)
+
+    def test_sweep_checks_what_batch_silently_skipped(self):
+        now = 2_000_000_000
+        left, log = self.sweep_against({i: now - 45 * 3600 + i for i in (10, 11, 20)}, now, fail_batch="silent")
+        self.assertEqual(left, [])
+        self.assertIn("видалено 3, не видалено 0", log)
+
+    def test_dead_chat_stops_after_first_batch(self):
+        n = len(self.calls)
+        self.tg_error["deleteMessages"] = self.tg_error["deleteMessage"] = "Bad Request: chat not found"
+        self.bot.delete_ids(1, list(range(1000, 0, -1)))
+        self.assertEqual(len(self.calls) - n, 101)
+
+    def test_second_pass_an_hour_later_covers_same_messages(self):
+        day, now = 24 * 3600, 2_000_000_000
+        self.bot.chat(1)["seen"] = [[10, now - 2 * day + 7200], [20, now]]
+        for _ in range(2):
+            n = len(self.calls)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.bot.sweep(now)
+            self.assertEqual([p["message_id"] for m, p in self.calls[n:] if m == "deleteMessage"], [10])
+
     def test_sweep_error_does_not_stop_other_chats_and_is_retried(self):
         day, now = 24 * 3600, 2_000_000_000
         for error in (TimeoutError("timed out"), "429"):
             with self.subTest(str(error)):
                 self.bot.state.clear()
                 for chat in (1, 2, 3):
-                    self.bot.chat(chat).update(seen=[[10, now - 2 * day], [20, now]])
+                    self.bot.chat(chat).update(seen=[[10, now - 2 * day + 7200], [20, now]])
                 if error == "429":
                     error = bot.TgError("Too Many Requests: retry after 5", 429)
                 tg = self.bot.tg
@@ -1130,27 +1188,32 @@ class BotTest(unittest.TestCase):
                         raise error
                     return tg(method, **params)
                 n = len(self.calls)
+                finished = set()
+                batches = lambda: [p for m, p in self.calls[n:] if m == "deleteMessages"]
                 with mock.patch.object(self.bot, "tg", flaky), contextlib.redirect_stdout(io.StringIO()):
-                    self.bot.sweep(now)
-                self.assertEqual([p["chat_id"] for _, p in self.calls[n:]], [2, 3])
+                    self.assertFalse(self.bot.sweep(now, finished))
+                self.assertEqual([p["chat_id"] for p in batches()], [2, 3])
                 c = self.bot.chat(1)
                 self.assertEqual((c.get("swept", 0), len(c["seen"])), (0, 2))  # не видалено — не позначено
                 n = len(self.calls)
-                self.bot.sweep(now)
-                self.assertEqual([(p["chat_id"], p["message_ids"][0]) for _, p in self.calls[n:]], [(1, 10)])
-                self.assertEqual((c["swept"], c["seen"]), (10, [[20, now]]))
+                self.assertTrue(self.bot.sweep(now, finished))  # решту чатів цього проходу не повторює
+                self.assertEqual([(p["chat_id"], p["message_ids"][0]) for p in batches()], [(1, 9)])
 
     def test_failed_sweep_repeats_same_night(self):
-        results = [False, True]
-        self.bot.sweep = lambda now_ts: results.pop(0)
+        results = [False, True, True]
+        self.bot.sweep = lambda now_ts, finished: results.pop(0)
         self.bot.sweep_due(at("03:59"))
-        self.assertEqual(len(results), 2)
+        self.assertEqual(len(results), 3)
         self.bot.sweep_due(at("04:00"))
         self.bot.sweep_due(at("04:05"))  # пауза SWEEP_RETRY
-        self.assertEqual(len(results), 1)
+        self.assertEqual(len(results), 2)
         self.bot.sweep_due(at("04:10"))
-        self.bot.sweep_due(at("04:30"))  # уже вдалося — до завтра
-        self.assertEqual((results, self.bot.swept_day), ([], at("04:00").date()))
+        self.bot.sweep_due(at("04:30"))  # уже вдалося — до другого проходу
+        self.assertEqual(len(results), 1)
+        self.bot.sweep_due(at("05:00"))
+        self.bot.sweep_due(at("05:30"))
+        self.bot.sweep_due(at("23:00"))  # до завтра
+        self.assertEqual(results, [])
 
     def test_slow_site_waits_once_per_pass(self):
         for chat in (1, 2, 3):
@@ -1348,19 +1411,192 @@ class BotTest(unittest.TestCase):
         self.text(1, bot.MY_ADDRESSES)
         self.assertEqual(len(self.sent()), n + 1)  # удруге — без нового «Меню»
 
-    def test_new_address_edits_pinned_status(self):
+    def test_select_moves_active_up_and_posts_schedule(self):
+        """Видалене з телефона повідомлення для бота «на місці» (правки вдаються) — тож графік завжди новий."""
+        old = self.two_addresses()
+        c = self.bot.chat(1)
+        self.text(1, bot.MY_ADDRESSES)
+        list_id, second = self.msg_id, self.sent()[-1]["reply_markup"]["inline_keyboard"][1][0]
+        n = len(self.calls)
+        self.lookup_reply = dict(SAMPLE, address="перша")
+        self.press(1, second["callback_data"], list_id)
+        new = self.calls[n:]
+        rows = [p["reply_markup"]["inline_keyboard"] for m, p in new
+                if m == "editMessageText" and p["message_id"] == list_id][-1]
+        self.assertEqual(rows[0][0]["text"], "🔔 " + second["text"])  # обрана — перша і з 🔔
+        self.assertFalse(rows[1][0]["text"].startswith("🔔"))
+        self.assertEqual(rows[-1][0]["text"], "❌ Скасувати")
+        self.assertIn("перша", [p for m, p in new if m == "sendPhoto"][-1]["caption"])
+        self.assertNotEqual(c["status_msg"], old)
+        self.assertIn(("deleteMessage", {"chat_id": 1, "message_id": old}), new)
+        self.assertEqual(self.pins(1)[-1], c["status_msg"])
+        # статус старший за 48 год, видалити не можна: правиться на місці, зайвого не лишається
+        old = c["status_msg"]
+        self.tg_error["deleteMessage"] = "Bad Request: message can't be deleted for everyone"
+        n = len(self.calls)
+        self.assertIn("ще раз", self.press(1, f"s:{self.pid(i=1)}", list_id))
+        self.assertNotIn("sendPhoto", [m for m, _ in self.calls[n:]])
+        self.assertIn("друга", self.captions(old)[-1])
+        self.assertEqual((c["status_msg"], self.pins(1)[-1]), (old, old))
+        # обрали вже активну — графіка не видно (видалили з телефона): новий, старий — без графіка й кнопки
+        self.assertIsNone(self.press(1, f"s:{self.pid()}", list_id))
+        self.assertNotEqual(c["status_msg"], old)
+        self.assertIn("друга", self.sent()[-1]["text"])
+        stub = [p for m, p in self.calls if m == "editMessageMedia" and p["message_id"] == old][-1]
+        self.assertEqual((stub["media"]["caption"], stub["reply_markup"]), (bot.OLD_STATUS, {"inline_keyboard": []}))
+
+    def failing(self, method, error, times=1):
+        """Обгортка tg: перші times викликів method — помилка."""
+        real, left = self.bot.tg, [times]
+
+        def tg(m, **params):
+            if m == method and left[0]:
+                left[0] -= 1
+                raise error
+            return real(m, **params)
+        return mock.patch.object(self.bot, "tg", tg)
+
+    def test_select_failed_status_is_retried_at_once(self):
+        self.two_addresses()
+        with self.failing("sendPhoto", TimeoutError("timed out")), self.assertRaises(TimeoutError):
+            self.press(1, f"s:{self.pid(i=1)}")
+        self.bot.refresh_due(bot.now_kyiv() + timedelta(seconds=1))
+        self.assertIn("перша", self.status_text())  # закріплений — уже про нову адресу
+
+    def test_select_shows_schedule_when_list_edit_fails(self):
+        self.two_addresses()
+        with self.failing("editMessageText", TimeoutError("timed out")):
+            self.press(1, f"s:{self.pid(i=1)}")
+        self.assertIn("перша", self.sent()[-1]["text"])
+
+    def test_parallel_selects_leave_list_with_real_active(self):
+        self.two_addresses()
+        self.add(1, "c", "третя")
+        c, real, threads = self.bot.chat(1), self.bot.tg, []
+        a, b = self.pid(i=1), self.pid(i=2)
+
+        def tg(method, **params):
+            if method == "editMessageText" and not threads:  # поки список малюється для «а», обирають «б»
+                threads.append(threading.Thread(target=self.bot.on_button, args=(1, 7, f"s:{b}")))
+                threads[0].start()
+                threads[0].join(0.3)
+            return real(method, **params)
+        self.bot.tg = tg
+        self.bot.on_button(1, 7, f"s:{a}")
+        threads[0].join(5)
+        rows = [p["reply_markup"]["inline_keyboard"] for m, p in self.calls
+                if m == "editMessageText" and p["message_id"] == 7][-1]
+        self.assertEqual(rows[0][0]["callback_data"], f"s:{b}")
+        self.assertIn(c["notify"]["address"], rows[0][0]["text"])
+
+    def test_old_status_removed_when_pin_fails(self):
+        old = self.two_addresses()
+        with self.failing("pinChatMessage", TimeoutError("timed out")), self.assertRaises(TimeoutError):
+            self.press(1, f"s:{self.pid(i=1)}")
+        self.assertIn(("deleteMessage", {"chat_id": 1, "message_id": old}), self.calls)
+
+    @mock.patch.object(bot, "REFRESH_COOLDOWN", 0)
+    def test_refresh_of_replaced_status_does_nothing(self):
+        old = self.two_addresses()
+        real = self.bot.lookup
+
+        def lookup(*a, **k):
+            self.bot.lookup = real
+            self.bot.on_button(1, 7, f"s:{self.pid(i=1)}")
+            self.seen = len(self.calls)
+            return real(*a, **k)
+        self.bot.lookup = lookup
+        self.assertEqual(self.bot.on_button(1, old, f"r:{self.pid()}"), "Адресу вже змінено")
+        self.assertEqual(self.calls[self.seen:], [])
+
+    def test_select_site_error_keeps_active(self):
+        self.two_addresses()
+        active = self.bot.chat(1)["notify"]
+        self.lookup_reply = bot.ApiError("Сайт ДТЕК недоступний", "site")
+        n = len(self.calls)
+        self.assertEqual(self.press(1, f"s:{self.pid(i=1)}"), "⚠️ Сайт ДТЕК недоступний")  # плашка
+        self.assertEqual(self.bot.chat(1)["notify"], active)
+        self.assertEqual([m for m, _ in self.calls[n:]], ["sendChatAction", "answerCallbackQuery"])  # у чаті — нічого
+
+    # --- сайт чи сервер не відповідає
+    @mock.patch.object(bot, "SLOW_AFTER", 0.05)
+    def test_button_is_answered_before_slow_site_replies(self):
+        self.two_addresses()
+        real, n = self.bot.lookup, len(self.calls)
+        answers = lambda: [p.get("text") for m, p in self.calls[n:] if m == "answerCallbackQuery"]
+
+        def lookup(*a, **k):
+            for _ in range(100):
+                if answers():
+                    break
+                bot.time.sleep(0.02)
+            self.early = answers()
+            return real(*a, **k)
+        self.bot.lookup = lookup
+        self.bot.handle({"callback_query": {"id": "q", "data": f"s:{self.pid(i=1)}",
+                                            "message": {"chat": {"id": 1}, "message_id": 7}}})
+        self.assertEqual(self.early, [bot.SLOW])
+        self.assertEqual(answers(), [bot.SLOW])  # відповідь на кнопку — одна
+        self.assertIn("перша", self.sent()[-1]["text"])  # а дію доведено до кінця
+        self.assertLessEqual(len(bot.SLOW), 200)
+
+    def test_add_without_site_shows_vanishing_notice(self):
+        later = []
+        self.bot.later = lambda seconds, target, *args: later.append((seconds, target, args)) or mock.Mock()
+        self.lookup_reply = bot.ApiError("Сайт ДТЕК тимчасово не відповідає", "site")
+        self.add(1, "Дніпро, Калинова, 116")
+        self.assertEqual(self.sent()[-1]["text"], "⚠️ Сайт ДТЕК тимчасово не відповідає")
+        self.assertTrue(self.sent()[-1]["disable_notification"])
+        self.assertTrue(self.bot.chat(1)["awaiting"])  # можна одразу надіслати ще раз
+        notice = self.msg_id
+        seconds, target, args = later[-1]
+        self.assertEqual(seconds, bot.NOTICE_FOR)
+        target(*args)
+        self.assertEqual(self.calls[-1], ("deleteMessage", {"chat_id": 1, "message_id": notice}))
+
+    def test_push_can_be_enabled_without_site(self):
+        self.add(1, "Дніпро, Калинова, 116")
+        self.press(1, "t:push")
+        c = self.bot.chat(1)
+        self.assertFalse(c["push"])
+        self.bot.subscribe = mock.Mock(side_effect=bot.ApiError("Сайт не відповідає", "site"))
+        self.assertIn("Збережено. Сайт", self.press(1, "t:push"))
+        self.assertEqual((c["push"], c["resub"]), (True, True))  # підпише щогодинна звірка
+
+    def test_known_reminder_is_sent_during_retry_pause(self):
+        self.add(1, "Дніпро, Калинова, 116")
+        self.lookup_reply = bot.ApiError("down", "site")
+        self.bot.retry[1] = (at("09:34"), 3)  # пауза 4 хв після помилок
+        asked = len(self.api)
+        self.bot.tick(at("09:30"))
+        self.assertIn("Через 30 хвилин вимкнуть світло", self.sent()[-1]["text"])
+        self.assertEqual((len(self.api), self.bot.retry[1]), (asked, (at("09:34"), 3)))  # сервер не питали, пауза триває
+
+    def test_status_comes_itself_after_start_without_site(self):
+        self.add(1, "Дніпро, Калинова, 116")
+        self.text(1, "/stop")
+        self.lookup_reply = bot.ApiError("Сайт не відповідає", "site")
+        self.text(1, "/start")
+        c = self.bot.chat(1)
+        self.assertFalse(c.get("status_msg"))
+        self.lookup_reply = SAMPLE
+        self.bot.refresh_due(bot.now_kyiv() + timedelta(seconds=1))
+        self.assertTrue(c["status_msg"])
+        self.assertEqual(self.pins(1)[-1], c["status_msg"])
+
+    def test_new_address_posts_new_status(self):
         self.add(1, "a", "перша")
         c = self.bot.chat(1)
         first = c["status_msg"]
         self.assertEqual(self.pins(1), [first])  # закріплено лише статус
         n = len([m for m, _ in self.calls if m in ("sendMessage", "sendPhoto")])
         self.add(1, "b", "друга")
-        self.assertEqual(c["status_msg"], first)  # той самий статус — виправлено на місці
+        self.assertNotEqual(c["status_msg"], first)
+        self.assertIn(("deleteMessage", {"chat_id": 1, "message_id": first}), self.calls)
         self.assertIn("друга", self.status_text())
         sends = [m for m, _ in self.calls if m in ("sendMessage", "sendPhoto")]
-        self.assertEqual(len(sends), n + 1)  # лише підказка «➕», статус не новий
-        self.assertEqual(self.calls[-1], ("pinChatMessage", {"chat_id": 1, "message_id": first,
-                                                             "disable_notification": True}))
+        self.assertEqual(len(sends), n + 2)  # підказка «➕» і новий статус
+        self.assertEqual(self.pins(1)[-1], c["status_msg"])
 
     def test_refresh_repins_unpinned_and_recreates_deleted(self):
         self.add(1, "Дніпро, Калинова, 116")
@@ -1388,7 +1624,7 @@ class BotTest(unittest.TestCase):
             if m == "editMessageText" or (m == "sendMessage" and "Черга" in p.get("text", "")):
                 return p["text"]
 
-    def test_clear_keeps_menu_and_status_in_place(self):
+    def test_clear_keeps_menu_and_posts_new_status(self):
         self.add(1, "Дніпро, Калинова, 116")
         c = self.bot.chat(1)
         menu, status = c["menu_msg"], c["status_msg"]
@@ -1396,16 +1632,44 @@ class BotTest(unittest.TestCase):
         before = len(self.calls)
         self.bot.handle({"message": {"chat": {"id": 1}, "text": bot.CLEAN, "message_id": 250}})
         methods = [m for m, _ in self.calls[before:]]
-        self.assertNotIn("sendMessage", methods)  # нічого нового
-        self.assertNotIn("sendPhoto", methods)
+        self.assertNotIn("sendMessage", methods)
+        self.assertEqual(methods.count("sendPhoto"), 1)  # видалений з телефона бот не бачить — статус завжди новий
         self.assertNotIn("unpinAllChatMessages", methods)
         pins = [p["message_id"] for m, p in self.calls[before:] if m == "pinChatMessage"]
-        self.assertEqual(pins, [status])  # статус закріплено ще раз (міг бути відкріплений); меню не чіпаємо
-        self.assertEqual((c["menu_msg"], c["status_msg"]), (menu, status))
+        self.assertEqual((pins, c["menu_msg"], c["status_msg"]), ([301], menu, 301))
         gone = self.deleted(1)
-        self.assertFalse({menu, status} & set(gone))
-        self.assertIn(250, gone)  # натиснута кнопка
-        self.assertEqual(max(gone), 253)  # +службові «закріплено»
+        self.assertFalse({menu, 301} & set(gone))
+        self.assertLessEqual({250, status}, set(gone))  # натиснута кнопка й старий статус
+        self.assertEqual(max(gone), 304)  # +службові «закріплено»
+
+    def test_clear_and_add_edit_status_older_than_48h(self):
+        status = self.two_addresses()
+        self.tg_error["deleteMessage"] = "Bad Request: message can't be deleted for everyone"
+        n = len(self.calls)
+        self.clear(1, 250)
+        self.add(1, "c")
+        self.assertNotIn("sendPhoto", [m for m, _ in self.calls[n:]])
+        self.assertEqual(self.bot.chat(1)["status_msg"], status)
+        self.assertNotIn(status, [i for m, p in self.calls if m == "deleteMessages" for i in p["message_ids"]])
+        self.assertFalse([p for p in self.captions(status) if p == bot.OLD_STATUS])
+
+    def test_clear_does_not_delete_status_of_parallel_select(self):
+        self.two_addresses()
+        c, real, threads = self.bot.chat(1), self.bot.tg, []
+
+        def tg(method, **params):
+            if method == "deleteMessages" and not threads:  # «🧹» уже видаляє, а користувач обирає адресу
+                threads.append(threading.Thread(target=self.bot.on_button, args=(1, 7, f"s:{self.pid(i=1)}")))
+                threads[0].start()
+                threads[0].join(0.3)
+            return real(method, **params)
+        self.bot.tg = tg
+        self.clear(1, 100)
+        threads[0].join(5)
+        self.assertIn("перша", self.status_text())
+        shown = [i for i, (m, p) in enumerate(self.calls) if m == "pinChatMessage" and p["message_id"] == c["status_msg"]][-1]
+        self.calls = self.calls[shown:]  # до появи статусу його номер у пачці нешкідливий
+        self.assertNotIn(c["status_msg"], self.deleted(1))
 
     def test_clear_recreates_deleted_status(self):
         self.add(1, "Дніпро, Калинова, 116")
@@ -1649,19 +1913,27 @@ class BotTest(unittest.TestCase):
         for button in (bot.ADD_ADDRESS, bot.MY_ADDRESSES, bot.SETTINGS, bot.DELETE_ADDRESS, bot.CLEAN):
             self.assertIn(f"\n«{button}» — ", help_text)  # кожна кнопка — з нового рядка
 
+    def test_clear_works_without_site(self):
+        self.add(1, "Дніпро, Калинова, 116")
+        c = self.bot.chat(1)
+        menu, status = c["menu_msg"], c["status_msg"]
+        self.lookup_reply = bot.ApiError("Сервер графіків недоступний", "site")
+        n = len(self.sent())
+        self.clear(1, 260)
+        self.assertEqual(len(self.sent()), n)  # жодних повідомлень про помилку
+        self.assertLessEqual({102, 260}, set(self.deleted(1)))
+        self.assertFalse({menu, status} & set(self.deleted(1)))
+        self.assertEqual((c["menu_msg"], c["status_msg"]), (menu, status))
+        self.assertLessEqual(self.bot.status_due[1], bot.now_kyiv())  # статус оновиться сам, щойно сайт відповість
+
     def test_clear_errors_and_no_address(self):
         self.add(1, "Дніпро, Калинова, 116")
-        self.lookup_reply = bot.ApiError("Сервер графіків недоступний", "site")
-        n = len(self.calls)
-        self.clear(1, 260)
-        self.assertFalse([m for m, _ in self.calls[n:] if m.startswith(("delete", "unpin", "pin"))])
-        self.assertIn("не очищено", self.sent()[-1]["text"])
         self.lookup_reply = SAMPLE
-        self.tg_error["deleteMessages"] = "Bad Request: message can't be deleted"
+        self.tg_error["deleteMessages"] = self.tg_error["deleteMessage"] = "Bad Request: message can't be deleted"
         self.clear(1, 270)
         singles = [p["message_id"] for m, p in self.calls if m == "deleteMessage"]
-        self.assertEqual(len(singles), 100)  # пачка з помилкою — поштучно, далі стоп
-        del self.tg_error["deleteMessages"]
+        self.assertEqual(len(singles), 101)  # старий статус + пачка з помилкою поштучно, далі стоп
+        del self.tg_error["deleteMessages"], self.tg_error["deleteMessage"]
         self.clear(2, 50)  # без адреси: «Меню» і підказка лишаються
         c = self.bot.chat(2)
         self.assertIn("Адрес немає", self.sent()[-1]["text"])
